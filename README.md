@@ -10,7 +10,7 @@ An organiser locks the exact prize pool when they create a competition. Builders
 
 - Realm on Onyx: https://onyx.testnets.gno.land/r/g1f7r7p3z2wd2felzllg8aus4lccetus89jxzrfd/tavernchest/v1
 - First competition: `:c/1` on that page
-- Demo video: (link added after recording)
+- Demo video: https://youtu.be/NZMnJa4TEcc
 - RealmCheck score: (added after deploy)
 
 ## Judges: the two-minute path
