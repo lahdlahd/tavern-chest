@@ -1,0 +1,1793 @@
+# Tavern Chest end-to-end check on a real in-memory node.
+# Built by tests/make-e2e.sh, which appends the package and realm sources.
+
+loadpkg gno.land/p/nt/avl/v0
+loadpkg gno.land/p/nt/ufmt/v0
+loadpkg gno.land/p/moul/txlink/v0
+loadpkg gno.land/p/nt/markdown/sanitize/v0
+loadpkg gno.land/p/joel/chest/v0 $WORK/chest
+loadpkg gno.land/r/joel/tavernchest $WORK/realm
+adduser judgea
+adduser judgeb
+
+gnoland start
+
+## locking the wrong amount is refused and nothing moves
+! gnokey maketx call -pkgpath gno.land/r/joel/tavernchest -func CreateCompetition -args 'E2E Cup' -args 'Clarity,Setup,Design' -args '40,30,30' -args $judgea_user_addr,$judgeb_user_addr -args '3000000,2000000' -args 100000 -args 200000 -args 300000 -args 400000 -args 1000 -send 4000000ugnot -gas-fee 1000000ugnot -gas-wanted 30000000 -broadcast -chainid=tendermint_test test1
+stderr 'send exactly 5000000ugnot, the prize table total'
+
+## locking the exact amount works
+gnokey maketx call -pkgpath gno.land/r/joel/tavernchest -func CreateCompetition -args 'E2E Cup' -args 'Clarity,Setup,Design' -args '40,30,30' -args $judgea_user_addr,$judgeb_user_addr -args '3000000,2000000' -args 100000 -args 200000 -args 300000 -args 400000 -args 1000 -send 5000000ugnot -gas-fee 1000000ugnot -gas-wanted 30000000 -broadcast -chainid=tendermint_test test1
+stdout '\(1 int\)'
+stdout 'OK!'
+
+## the realm holds what it owes
+gnokey query vm/qeval --data 'gno.land/r/joel/tavernchest.Solvency()'
+stdout '\(true bool\)'
+stdout '\(5000000 int64\)'
+
+## a run script can't lock a pool for you
+! gnokey maketx run -send 5000000ugnot -gas-fee 1000000ugnot -gas-wanted 30000000 -broadcast -chainid=tendermint_test test1 $WORK/run/create.gno
+stderr 'call this function directly from your address'
+
+## a run script can't claim or reclaim
+! gnokey maketx run -gas-fee 1000000ugnot -gas-wanted 30000000 -broadcast -chainid=tendermint_test test1 $WORK/run/claim.gno
+stderr 'call this function directly from your address'
+! gnokey maketx run -gas-fee 1000000ugnot -gas-wanted 30000000 -broadcast -chainid=tendermint_test test1 $WORK/run/reclaim.gno
+stderr 'call this function directly from your address'
+
+## still solvent, still 5 GNOT held
+gnokey query vm/qeval --data 'gno.land/r/joel/tavernchest.Solvency()'
+stdout '\(true bool\)'
+stdout '\(5000000 int64\)'
+
+## the home page renders
+gnokey query vm/qrender --data 'gno.land/r/joel/tavernchest:'
+stdout 'Tavern Chest'
+stdout 'E2E Cup'
+
+-- run/create.gno --
+package main
+
+import "gno.land/r/joel/tavernchest"
+
+func main(cur realm) {
+	tavernchest.CreateCompetition(cross(cur), "Run Cup", "A,B", "50,50", "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5,g1us8428u2a5satrlxzagqqa5m6vmuze025anjlj", "5000000", 100000, 200000, 300000, 400000, 1000)
+}
+-- run/claim.gno --
+package main
+
+import "gno.land/r/joel/tavernchest"
+
+func main(cur realm) {
+	tavernchest.Claim(cross(cur), 1, 1)
+}
+-- run/reclaim.gno --
+package main
+
+import "gno.land/r/joel/tavernchest"
+
+func main(cur realm) {
+	tavernchest.Reclaim(cross(cur), 1)
+}
+-- chest/gnomod.toml --
+module = "gno.land/p/joel/chest/v0"
+gno = "0.9"
+-- chest/chest.gno --
+// Package chest is the scoring engine behind Tavern Chest.
+//
+// It holds every piece of math a judged prize competition needs and never
+// touches coins, so any realm can import it: rubric validation, weighted
+// totals, judge normalisation, ranking with tie-breaks, the prize-tranche
+// split and the commit-reveal hash.
+//
+// All arithmetic is integer, in fixed point with Scale = 100 (so a score of
+// 73.25 is stored as 7325). Divisions round down.
+package chest
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"strconv"
+	"strings"
+)
+
+const (
+	// Scale is the fixed-point factor used for every score.
+	Scale = 100
+	// MaxScore is the highest score a judge can give on one criterion.
+	MaxScore = 10
+	// TotalWeight is what the rubric weights must add up to.
+	TotalWeight = 100
+	// MaxRaw is the highest raw or adjusted score, 100.00 in fixed point.
+	MaxRaw int64 = 100 * Scale
+	// MaxCriteria bounds the rubric size.
+	MaxCriteria = 6
+	// MaxCriterionName bounds a criterion name, in bytes.
+	MaxCriterionName = 40
+	// MinJudgesPerEntry is how many valid score sheets an entry needs to be
+	// ranked.
+	MinJudgesPerEntry = 2
+
+	// Tranche shares of a prize, in percent: 25% upfront, 25% at checkpoint
+	// 1, and the rest (50%) at checkpoint 2.
+	UpfrontPct       = 25
+	CheckpointOnePct = 25
+
+	hashDomain = "tavernchest/v1"
+)
+
+var (
+	ErrRubricSize    = errors.New("rubric needs 1 to 6 criteria")
+	ErrRubricWeights = errors.New("rubric weights must be positive and add up to 100")
+	ErrRubricName    = errors.New("criterion names must be 1 to 40 characters, unique, with no comma or line break")
+	ErrScoreCount    = errors.New("one score per criterion is required")
+	ErrScoreRange    = errors.New("each score must be a whole number from 0 to 10")
+)
+
+// Criterion is one line of a rubric.
+type Criterion struct {
+	Name   string
+	Weight int
+}
+
+// Rubric is an ordered list of criteria. The first criterion is the first
+// tie-breaker.
+type Rubric []Criterion
+
+// ParseRubric builds a rubric from comma-separated names and weights, for
+// example "Clarity,Setup,Design" and "40,30,30".
+func ParseRubric(names, weights string) (Rubric, error) {
+	ns := splitList(names)
+	ws := splitList(weights)
+	if len(ns) != len(ws) {
+		return nil, errors.New("rubric needs one weight per criterion")
+	}
+	r := make(Rubric, len(ns))
+	for i := range ns {
+		w, err := strconv.Atoi(ws[i])
+		if err != nil {
+			return nil, ErrRubricWeights
+		}
+		r[i] = Criterion{Name: ns[i], Weight: w}
+	}
+	if err := r.Validate(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// Validate checks the rubric's size, names and weights.
+func (r Rubric) Validate() error {
+	if len(r) < 1 || len(r) > MaxCriteria {
+		return ErrRubricSize
+	}
+	sum := 0
+	seen := map[string]bool{}
+	for _, c := range r {
+		if c.Weight <= 0 || c.Weight > TotalWeight {
+			return ErrRubricWeights
+		}
+		sum += c.Weight
+		if c.Name == "" || len(c.Name) > MaxCriterionName ||
+			strings.ContainsAny(c.Name, ",\n\r") || seen[c.Name] {
+			return ErrRubricName
+		}
+		seen[c.Name] = true
+	}
+	if sum != TotalWeight {
+		return ErrRubricWeights
+	}
+	return nil
+}
+
+// ParseScores reads comma-separated scores, for example "8,7,9", and checks
+// them against the rubric.
+func (r Rubric) ParseScores(csv string) ([]int, error) {
+	parts := splitList(csv)
+	scores := make([]int, len(parts))
+	for i, p := range parts {
+		v, err := strconv.Atoi(p)
+		if err != nil {
+			return nil, ErrScoreRange
+		}
+		scores[i] = v
+	}
+	if err := r.ValidateScores(scores); err != nil {
+		return nil, err
+	}
+	return scores, nil
+}
+
+// ValidateScores checks one judge's scores for one entry.
+func (r Rubric) ValidateScores(scores []int) error {
+	if len(scores) != len(r) {
+		return ErrScoreCount
+	}
+	for _, s := range scores {
+		if s < 0 || s > MaxScore {
+			return ErrScoreRange
+		}
+	}
+	return nil
+}
+
+// Raw returns a judge's weighted score for one entry, from 0 to 100, in
+// fixed point (0 to 10000). It is the weighted sum divided by 10, which is
+// exact at Scale 100: sum(w*s)/10*100 = sum(w*s)*10.
+// The scores must already be valid for this rubric.
+func (r Rubric) Raw(scores []int) int64 {
+	var sum int64
+	for i, c := range r {
+		sum += int64(c.Weight) * int64(scores[i])
+	}
+	return sum * 10
+}
+
+// Sheet is one judge's revealed, non-recused scores for one entry.
+type Sheet struct {
+	Judge string // judge address
+	Entry int    // entry ID; IDs grow in submission order
+	Raw   int64  // weighted score in fixed point, 0 to 10000
+	First int    // score on the first criterion, 0 to 10
+}
+
+// JudgeStat describes one judge's normalisation.
+type JudgeStat struct {
+	Judge  string
+	Count  int   // sheets the judge revealed
+	Mean   int64 // m_j: mean of the judge's raw scores
+	Offset int64 // M - m_j: what normalisation adds to each of the judge's scores
+}
+
+// Normalize removes harsh and lenient bias between judges.
+//
+// For judge j, m_j is the mean of j's raw scores, and M is the mean of the
+// judge means (each judge who revealed at least once counts once). Each
+// sheet's adjusted score is min(100, max(0, raw - m_j + M)).
+//
+// It returns the adjusted score for each sheet (same order as sheets), the
+// per-judge stats in order of first appearance, and M.
+func Normalize(sheets []Sheet) (adjusted []int64, stats []JudgeStat, grand int64) {
+	idx := map[string]int{}
+	sums := []int64{}
+	for _, s := range sheets {
+		i, ok := idx[s.Judge]
+		if !ok {
+			i = len(stats)
+			idx[s.Judge] = i
+			stats = append(stats, JudgeStat{Judge: s.Judge})
+			sums = append(sums, 0)
+		}
+		stats[i].Count++
+		sums[i] += s.Raw
+	}
+	if len(stats) == 0 {
+		return nil, nil, 0
+	}
+	var meanSum int64
+	for i := range stats {
+		stats[i].Mean = sums[i] / int64(stats[i].Count)
+		meanSum += stats[i].Mean
+	}
+	grand = meanSum / int64(len(stats))
+	for i := range stats {
+		stats[i].Offset = grand - stats[i].Mean
+	}
+	adjusted = make([]int64, len(sheets))
+	for k, s := range sheets {
+		adjusted[k] = clamp(s.Raw+stats[idx[s.Judge]].Offset, 0, MaxRaw)
+	}
+	return adjusted, stats, grand
+}
+
+// Result is one entry's final standing.
+type Result struct {
+	Entry  int
+	Judges int   // valid sheets counted
+	Score  int64 // mean adjusted score, fixed point
+	First  int64 // mean first-criterion score, fixed point (0 to 1000)
+	Ranked bool  // false when fewer than MinJudgesPerEntry sheets count
+	Rank   int   // 1-based; 0 when unranked
+}
+
+// Rank scores and orders the entries.
+//
+// entries lists every entry ID. sheets and adjusted come from Normalize.
+// Ranked entries come first, ordered by score (higher first), then by the
+// first criterion (higher first), then by entry ID (earlier submission
+// first). Unranked entries follow in entry ID order.
+func Rank(entries []int, sheets []Sheet, adjusted []int64) []Result {
+	res := make([]Result, len(entries))
+	pos := map[int]int{}
+	for i, e := range entries {
+		res[i] = Result{Entry: e}
+		pos[e] = i
+	}
+	sumAdj := make([]int64, len(entries))
+	sumFirst := make([]int64, len(entries))
+	for k, s := range sheets {
+		i, ok := pos[s.Entry]
+		if !ok {
+			continue
+		}
+		res[i].Judges++
+		sumAdj[i] += adjusted[k]
+		sumFirst[i] += int64(s.First) * Scale
+	}
+	for i := range res {
+		if res[i].Judges >= MinJudgesPerEntry {
+			res[i].Ranked = true
+			res[i].Score = sumAdj[i] / int64(res[i].Judges)
+			res[i].First = sumFirst[i] / int64(res[i].Judges)
+		} else if res[i].Judges > 0 {
+			res[i].Score = sumAdj[i] / int64(res[i].Judges)
+			res[i].First = sumFirst[i] / int64(res[i].Judges)
+		}
+	}
+	// Insertion sort: lists are small and bounded, and it is stable.
+	for i := 1; i < len(res); i++ {
+		for j := i; j > 0 && before(res[j], res[j-1]); j-- {
+			res[j], res[j-1] = res[j-1], res[j]
+		}
+	}
+	rank := 0
+	for i := range res {
+		if res[i].Ranked {
+			rank++
+			res[i].Rank = rank
+		}
+	}
+	return res
+}
+
+// before reports whether a ranks ahead of b.
+func before(a, b Result) bool {
+	if a.Ranked != b.Ranked {
+		return a.Ranked
+	}
+	if !a.Ranked {
+		return a.Entry < b.Entry
+	}
+	if a.Score != b.Score {
+		return a.Score > b.Score
+	}
+	if a.First != b.First {
+		return a.First > b.First
+	}
+	return a.Entry < b.Entry
+}
+
+// Split divides a prize into its upfront part and its two checkpoint
+// tranches. With tranches off, the whole prize is upfront. The parts always
+// add up to amount.
+func Split(amount int64, tranches bool) (upfront, checkpoint1, checkpoint2 int64) {
+	if !tranches {
+		return amount, 0, 0
+	}
+	upfront = amount * UpfrontPct / 100
+	checkpoint1 = amount * CheckpointOnePct / 100
+	checkpoint2 = amount - upfront - checkpoint1
+	return
+}
+
+// CommitHash is the value a judge commits before revealing. It is the hex
+// sha256 of the entry ID, the scores, the reason and the salt, in that
+// fixed order. The reason is length-prefixed so no choice of reason or salt
+// can make two different reveals hash the same.
+func CommitHash(entry int, scores []int, reason, salt string) string {
+	var b strings.Builder
+	b.WriteString(hashDomain)
+	b.WriteString("\n")
+	b.WriteString(strconv.Itoa(entry))
+	b.WriteString("\n")
+	for i, s := range scores {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(strconv.Itoa(s))
+	}
+	b.WriteString("\n")
+	b.WriteString(strconv.Itoa(len(reason)))
+	b.WriteString(":")
+	b.WriteString(reason)
+	b.WriteString("\n")
+	b.WriteString(salt)
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// FormatScore prints a fixed-point score with two decimals, e.g. 7325 as
+// "73.25".
+func FormatScore(v int64) string {
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	frac := v % Scale
+	s := strconv.FormatInt(v/Scale, 10) + "."
+	if frac < 10 {
+		s += "0"
+	}
+	s += strconv.FormatInt(frac, 10)
+	if neg {
+		return "-" + s
+	}
+	return s
+}
+
+func splitList(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return []string{}
+	}
+	parts := strings.Split(s, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts
+}
+
+func clamp(v, lo, hi int64) int64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+-- realm/gnomod.toml --
+module = "gno.land/r/joel/tavernchest"
+gno = "0.9"
+-- realm/tavernchest.gno --
+// Package tavernchest runs judged prize competitions with the prize money
+// locked in public.
+//
+// An organiser locks the whole prize pool when creating a competition.
+// Builders submit entries. A fixed judge panel scores each entry on a
+// weighted rubric with commit-reveal, a public reason per score, conflict
+// recusal and judge normalisation. Anyone can finalise after the reveal
+// deadline; winners then claim. After the lock, coins leave the realm only
+// through Claim, ClaimTranche and Reclaim. There is no admin, no pause and
+// no withdrawal.
+//
+// Unofficial community project; not affiliated with or endorsed by the
+// gno.land core team.
+package tavernchest
+
+import (
+	"chain"
+	"chain/banker"
+	"chain/runtime"
+	"chain/runtime/unsafe"
+	"strconv"
+	"strings"
+
+	"gno.land/p/joel/chest/v0"
+	"gno.land/p/nt/avl/v0"
+	"gno.land/p/nt/ufmt/v0"
+)
+
+const (
+	Denom = "ugnot"
+
+	MinJudges           = 2
+	MaxJudges           = 7
+	MaxPrizes           = 16
+	MaxEntries          = 64
+	MaxTitle            = 80
+	MaxRepo             = 200
+	MaxRealmPath        = 120
+	MaxReason           = 280
+	MaxSalt             = 128
+	MaxPrize      int64 = 1_000_000_000_000_000 // per rank, in ugnot
+	MaxDeadline   int64 = 1_000_000_000         // block height bound, keeps sums safe
+	MaxTrancheGap int64 = 100_000_000           // blocks per checkpoint window
+)
+
+// Part states for each slot's three parts (upfront, checkpoint 1, checkpoint 2).
+const (
+	partOwed      = 0
+	partPaid      = 1
+	partReclaimed = 2
+)
+
+// Entry is one submission.
+type Entry struct {
+	ID        int
+	Submitter address
+	Title     string
+	Repo      string
+	RealmPath string
+	Height    int64
+}
+
+// Reveal is one judge's revealed scores for one entry.
+type Reveal struct {
+	Scores   []int
+	Reason   string
+	Raw      int64 // fixed point
+	Adjusted int64 // fixed point, set at finalisation
+	Counted  bool  // true if the sheet counted toward a ranked or unranked score
+	Height   int64
+}
+
+// Slot is one row of the prize table after finalisation.
+type Slot struct {
+	Rank      int
+	Amount    int64
+	Entry     int // 0 when no eligible entry took this rank
+	Winner    address
+	Parts     [3]int64
+	State     [3]int
+	Approvals [2][]address // judges approving checkpoint 1 and checkpoint 2
+}
+
+// Payout is one coin movement out of the realm.
+type Payout struct {
+	Kind   string // "claim", "tranche 1", "tranche 2", "reclaim"
+	Rank   int    // 0 for reclaim
+	To     address
+	Amount int64
+	Height int64
+}
+
+// Competition is one locked prize competition.
+type Competition struct {
+	ID            int
+	Organiser     address
+	Title         string
+	Rubric        chest.Rubric
+	Judges        []address
+	Prizes        []int64
+	SubmitBy      int64
+	CommitBy      int64
+	RevealBy      int64
+	ClaimBy       int64
+	TrancheWindow int64 // 0 means the whole prize is paid upfront
+	CreatedAt     int64
+
+	Locked    int64
+	Paid      int64
+	Reclaimed int64
+
+	Entries  []*Entry
+	commits  *avl.Tree // judge/entry -> hash
+	reveals  *avl.Tree // judge/entry -> *Reveal
+	recusals *avl.Tree // judge/entry -> height
+
+	Finalized   bool
+	FinalizedAt int64
+	Results     []chest.Result
+	Stats       []chest.JudgeStat
+	Grand       int64
+	Slots       []*Slot
+	Payouts     []Payout
+}
+
+var (
+	competitions = avl.NewTree() // padded ID -> *Competition
+	lastID       int
+	selfAddr     address
+	selfPkgPath  string
+	totalLocked  int64
+	totalPaid    int64
+	totalBack    int64
+)
+
+func init(cur realm) {
+	selfAddr = cur.Address()
+	selfPkgPath = cur.PkgPath()
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+
+// CreateCompetition locks a prize pool and opens a competition. The caller
+// becomes the organiser and must send exactly the prize-table total in
+// ugnot.
+//
+//   - criteria and weights: comma-separated, e.g. "Clarity,Setup,Design"
+//     and "40,30,30"; weights add up to 100.
+//   - judges: comma-separated addresses, 2 to 7.
+//   - prizes: comma-separated ugnot amounts per rank, highest first.
+//   - submitBy < commitBy < revealBy < claimBy: block heights.
+//   - trancheWindow: 0 pays every prize upfront. Otherwise 25% is upfront
+//     and the rest is held back for two checkpoints, each trancheWindow
+//     blocks long, starting at claimBy.
+func CreateCompetition(cur realm, title, criteria, weights, judges, prizes string,
+	submitBy, commitBy, revealBy, claimBy, trancheWindow int64,
+) int {
+	assertDirect(cur)
+	organiser := cur.Previous().Address()
+	now := runtime.ChainHeight()
+
+	title = checkLine(title, MaxTitle, "title")
+	rubric, err := chest.ParseRubric(criteria, weights)
+	if err != nil {
+		panic(err)
+	}
+	panel := parseJudges(judges)
+	table, total := parsePrizes(prizes)
+
+	if !(now < submitBy && submitBy < commitBy && commitBy < revealBy && revealBy < claimBy && claimBy <= MaxDeadline) {
+		panic("deadlines must be block heights in the future, in order: submission < commit < reveal < claim")
+	}
+	if trancheWindow < 0 || trancheWindow > MaxTrancheGap {
+		panic("trancheWindow must be from 0 to " + strconv.FormatInt(MaxTrancheGap, 10) + " blocks")
+	}
+
+	sent := unsafe.OriginSend()
+	if len(sent) != 1 || sent[0].Denom != Denom || sent[0].Amount != total {
+		panic(ufmt.Sprintf("send exactly %d%s, the prize table total", total, Denom))
+	}
+
+	lastID++
+	c := &Competition{
+		ID:            lastID,
+		Organiser:     organiser,
+		Title:         title,
+		Rubric:        rubric,
+		Judges:        panel,
+		Prizes:        table,
+		SubmitBy:      submitBy,
+		CommitBy:      commitBy,
+		RevealBy:      revealBy,
+		ClaimBy:       claimBy,
+		TrancheWindow: trancheWindow,
+		CreatedAt:     now,
+		Locked:        total,
+		commits:       avl.NewTree(),
+		reveals:       avl.NewTree(),
+		recusals:      avl.NewTree(),
+	}
+	competitions.Set(idKey(c.ID), c)
+	totalLocked += total
+	chain.Emit("CompetitionCreated", "id", strconv.Itoa(c.ID), "locked", strconv.FormatInt(total, 10))
+	return c.ID
+}
+
+// Submit adds an entry. Anyone but a judge can submit, once per address,
+// until the submission deadline. realmPath is optional.
+func Submit(cur realm, competition int, title, repo, realmPath string) int {
+	caller := cur.Previous().Address()
+	c := mustGet(competition)
+	if runtime.ChainHeight() > c.SubmitBy {
+		panic("submissions are closed")
+	}
+	if c.isJudge(caller) {
+		panic("judges can't submit entries")
+	}
+	if len(c.Entries) >= MaxEntries {
+		panic("this competition is full")
+	}
+	for _, e := range c.Entries {
+		if e.Submitter == caller {
+			panic("this address already has an entry")
+		}
+	}
+	title = checkLine(title, MaxTitle, "title")
+	repo = checkURL(repo)
+	realmPath = strings.TrimSpace(realmPath)
+	if realmPath != "" {
+		if len(realmPath) > MaxRealmPath || !strings.HasPrefix(realmPath, "gno.land/") || strings.ContainsAny(realmPath, " \t\r\n") {
+			panic("realmPath must start with gno.land/ and have no spaces")
+		}
+	}
+	e := &Entry{
+		ID:        len(c.Entries) + 1,
+		Submitter: caller,
+		Title:     title,
+		Repo:      repo,
+		RealmPath: realmPath,
+		Height:    runtime.ChainHeight(),
+	}
+	c.Entries = append(c.Entries, e)
+	chain.Emit("EntrySubmitted", "competition", strconv.Itoa(c.ID), "entry", strconv.Itoa(e.ID))
+	return e.ID
+}
+
+// DeclareConflict recuses the calling judge from one entry. It is public
+// and final, and it drops any commitment the judge made for that entry.
+func DeclareConflict(cur realm, competition, entry int) {
+	judge := cur.Previous().Address()
+	c := mustGet(competition)
+	c.mustJudge(judge)
+	c.mustEntry(entry)
+	if runtime.ChainHeight() > c.CommitBy {
+		panic("conflicts must be declared before the commit deadline")
+	}
+	k := sheetKey(judge, entry)
+	if c.recusals.Has(k) {
+		panic("already recused from this entry")
+	}
+	c.recusals.Set(k, runtime.ChainHeight())
+	c.commits.Remove(k)
+	chain.Emit("ConflictDeclared", "competition", strconv.Itoa(c.ID), "entry", strconv.Itoa(entry), "judge", judge.String())
+}
+
+// CommitScores stores the hash of a judge's scores, reason and salt for one
+// entry. Compute the hash with CommitHash. A judge can replace their
+// commitment until the commit deadline.
+func CommitScores(cur realm, competition, entry int, hash string) {
+	judge := cur.Previous().Address()
+	c := mustGet(competition)
+	c.mustJudge(judge)
+	c.mustEntry(entry)
+	if runtime.ChainHeight() > c.CommitBy {
+		panic("the commit phase is over")
+	}
+	k := sheetKey(judge, entry)
+	if c.recusals.Has(k) {
+		panic("you recused yourself from this entry")
+	}
+	if !isHash(hash) {
+		panic("hash must be 64 lowercase hex characters")
+	}
+	c.commits.Set(k, hash)
+	chain.Emit("ScoresCommitted", "competition", strconv.Itoa(c.ID), "entry", strconv.Itoa(entry), "judge", judge.String())
+}
+
+// RevealScores opens a judge's commitment. scores is comma-separated, one
+// whole number from 0 to 10 per criterion, in rubric order. reason is one
+// public line. Reveals are accepted after the commit deadline and up to the
+// reveal deadline.
+func RevealScores(cur realm, competition, entry int, scores, reason, salt string) {
+	judge := cur.Previous().Address()
+	c := mustGet(competition)
+	c.mustJudge(judge)
+	c.mustEntry(entry)
+	now := runtime.ChainHeight()
+	if now <= c.CommitBy {
+		panic("reveals open after the commit deadline")
+	}
+	if now > c.RevealBy {
+		panic("the reveal phase is over")
+	}
+	k := sheetKey(judge, entry)
+	if c.recusals.Has(k) {
+		panic("you recused yourself from this entry")
+	}
+	stored := c.commits.Get(k)
+	if stored == nil {
+		panic("no commitment for this entry")
+	}
+	if c.reveals.Has(k) {
+		panic("already revealed")
+	}
+	parsed, err := c.Rubric.ParseScores(scores)
+	if err != nil {
+		panic(err)
+	}
+	if len(salt) > MaxSalt {
+		panic("salt is too long")
+	}
+	if chest.CommitHash(entry, parsed, reason, salt) != stored.(string) {
+		panic("reveal doesn't match the commitment")
+	}
+	// The published reason is exactly the committed one, so it is checked
+	// as-is, not trimmed.
+	if reason != strings.TrimSpace(reason) {
+		panic("reason must not start or end with spaces")
+	}
+	checkLine(reason, MaxReason, "reason")
+	c.reveals.Set(k, &Reveal{
+		Scores: parsed,
+		Reason: reason,
+		Raw:    c.Rubric.Raw(parsed),
+		Height: now,
+	})
+	chain.Emit("ScoresRevealed", "competition", strconv.Itoa(c.ID), "entry", strconv.Itoa(entry), "judge", judge.String())
+}
+
+// Finalize ranks the entries and fixes each prize slot. Anyone can call it
+// once the reveal deadline has passed.
+func Finalize(cur realm, competition int) {
+	c := mustGet(competition)
+	if runtime.ChainHeight() <= c.RevealBy {
+		panic("finalize opens after the reveal deadline")
+	}
+	if c.Finalized {
+		panic("already finalized")
+	}
+	c.finalize()
+}
+
+// Claim pays the upfront part of the prize at rank to its winner, before
+// the claim deadline.
+func Claim(cur realm, competition, rank int) {
+	assertDirect(cur)
+	caller := cur.Previous().Address()
+	c := mustGet(competition)
+	now := runtime.ChainHeight()
+	if !c.Finalized {
+		if now <= c.RevealBy {
+			panic("claims open after the reveal deadline")
+		}
+		c.finalize()
+	}
+	if now > c.ClaimBy {
+		panic("the claim window is over")
+	}
+	s := c.mustWinnerSlot(rank, caller)
+	c.pay(cur, s, 0, caller, "claim")
+}
+
+// ApproveTranche records a judge's vote to release checkpoint 1 or 2 of
+// the prize at rank. Votes are open during that checkpoint's window.
+func ApproveTranche(cur realm, competition, rank, checkpoint int) {
+	judge := cur.Previous().Address()
+	c := mustGet(competition)
+	c.mustJudge(judge)
+	s := c.mustTrancheSlot(rank, checkpoint)
+	for _, a := range s.Approvals[checkpoint-1] {
+		if a == judge {
+			panic("already approved")
+		}
+	}
+	s.Approvals[checkpoint-1] = append(s.Approvals[checkpoint-1], judge)
+	chain.Emit("TrancheApproved", "competition", strconv.Itoa(c.ID), "rank", strconv.Itoa(rank),
+		"checkpoint", strconv.Itoa(checkpoint), "judge", judge.String())
+}
+
+// ClaimTranche pays checkpoint 1 or 2 of the prize at rank to its winner,
+// once a majority of the judge panel approved it, during that checkpoint's
+// window.
+func ClaimTranche(cur realm, competition, rank, checkpoint int) {
+	assertDirect(cur)
+	caller := cur.Previous().Address()
+	c := mustGet(competition)
+	s := c.mustTrancheSlot(rank, checkpoint)
+	if s.Winner != caller {
+		panic("only the winner can claim this prize")
+	}
+	if len(s.Approvals[checkpoint-1])*2 <= len(c.Judges) {
+		panic("a majority of judges hasn't approved this checkpoint yet")
+	}
+	c.pay(cur, s, checkpoint, caller, "tranche "+strconv.Itoa(checkpoint))
+}
+
+// Reclaim returns to the organiser everything that can no longer be paid:
+// prize slots no eligible entry took, upfront parts unclaimed by the claim
+// deadline, and tranches still unpaid when their checkpoint window closed.
+// It can be called again as more becomes reclaimable.
+func Reclaim(cur realm, competition int) int64 {
+	assertDirect(cur)
+	caller := cur.Previous().Address()
+	c := mustGet(competition)
+	if caller != c.Organiser {
+		panic("only the organiser can reclaim")
+	}
+	now := runtime.ChainHeight()
+	if now <= c.ClaimBy {
+		panic("reclaim opens after the claim deadline")
+	}
+	if !c.Finalized {
+		c.finalize()
+	}
+	var amount int64
+	for _, s := range c.Slots {
+		for p := 0; p < 3; p++ {
+			if s.State[p] != partOwed || s.Parts[p] == 0 {
+				continue
+			}
+			if p > 0 && now <= c.checkpointClose(p) {
+				continue
+			}
+			s.State[p] = partReclaimed
+			amount += s.Parts[p]
+		}
+	}
+	if amount == 0 {
+		panic("nothing to reclaim right now")
+	}
+	c.Reclaimed += amount
+	totalBack += amount
+	c.Payouts = append(c.Payouts, Payout{Kind: "reclaim", To: caller, Amount: amount, Height: now})
+	chain.Emit("Reclaimed", "competition", strconv.Itoa(c.ID), "amount", strconv.FormatInt(amount, 10))
+	send(cur, caller, amount)
+	return amount
+}
+
+// ---------------------------------------------------------------------------
+// Read functions
+
+// CommitHash returns the commitment for a judge's scores, reason and salt.
+// Querying it sends your salt to the node you query; for real judging,
+// compute it offline (see the :guide page).
+func CommitHash(entry int, scores, reason, salt string) string {
+	parts := strings.Split(scores, ",")
+	parsed := make([]int, len(parts))
+	for i, p := range parts {
+		v, err := strconv.Atoi(strings.TrimSpace(p))
+		if err != nil {
+			panic("scores must be comma-separated whole numbers")
+		}
+		parsed[i] = v
+	}
+	return chest.CommitHash(entry, parsed, reason, salt)
+}
+
+// Solvency reports whether the realm holds at least what it still owes
+// across all competitions.
+func Solvency() (ok bool, balance int64, owed int64) {
+	balance = banker.NewReadonlyBanker().GetCoins(selfAddr).AmountOf(Denom)
+	owed = totalLocked - totalPaid - totalBack
+	return balance >= owed, balance, owed
+}
+
+// GetCompetition returns a competition's settings and state as JSON.
+func GetCompetition(competition int) string {
+	c := mustGet(competition)
+	var b strings.Builder
+	b.WriteString("{")
+	jsonInt(&b, "id", int64(c.ID), false)
+	jsonStr(&b, "title", c.Title, true)
+	jsonStr(&b, "organiser", c.Organiser.String(), true)
+	jsonStr(&b, "phase", c.Phase(), true)
+	b.WriteString(`,"criteria":[`)
+	for i, cr := range c.Rubric {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString("{")
+		jsonStr(&b, "name", cr.Name, false)
+		jsonInt(&b, "weight", int64(cr.Weight), true)
+		b.WriteString("}")
+	}
+	b.WriteString(`],"judges":[`)
+	for i, j := range c.Judges {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(strconv.Quote(j.String()))
+	}
+	b.WriteString(`],"prizes":[`)
+	for i, p := range c.Prizes {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(strconv.FormatInt(p, 10))
+	}
+	b.WriteString("]")
+	jsonInt(&b, "submitBy", c.SubmitBy, true)
+	jsonInt(&b, "commitBy", c.CommitBy, true)
+	jsonInt(&b, "revealBy", c.RevealBy, true)
+	jsonInt(&b, "claimBy", c.ClaimBy, true)
+	jsonInt(&b, "trancheWindow", c.TrancheWindow, true)
+	jsonInt(&b, "entries", int64(len(c.Entries)), true)
+	jsonInt(&b, "locked", c.Locked, true)
+	jsonInt(&b, "paid", c.Paid, true)
+	jsonInt(&b, "reclaimed", c.Reclaimed, true)
+	jsonInt(&b, "owed", c.Owed(), true)
+	b.WriteString("}")
+	return b.String()
+}
+
+// GetLeaderboard returns the final standings as JSON. It is empty until
+// the competition is finalized.
+func GetLeaderboard(competition int) string {
+	c := mustGet(competition)
+	var b strings.Builder
+	b.WriteString("[")
+	for i, r := range c.Results {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString("{")
+		jsonInt(&b, "entry", int64(r.Entry), false)
+		jsonInt(&b, "rank", int64(r.Rank), true)
+		jsonInt(&b, "score", r.Score, true)
+		jsonInt(&b, "judges", int64(r.Judges), true)
+		jsonInt(&b, "prize", c.prizeForEntry(r.Entry), true)
+		b.WriteString("}")
+	}
+	b.WriteString("]")
+	return b.String()
+}
+
+// GetScorecard returns one judge's revealed scores, misses and recusals as
+// JSON.
+func GetScorecard(competition int, judge address) string {
+	c := mustGet(competition)
+	c.mustJudge(judge)
+	var b strings.Builder
+	b.WriteString("{")
+	jsonStr(&b, "judge", judge.String(), false)
+	jsonInt(&b, "offset", c.offsetOf(judge), true)
+	b.WriteString(`,"sheets":[`)
+	n := 0
+	for _, e := range c.Entries {
+		k := sheetKey(judge, e.ID)
+		status, rv := c.sheetStatus(k)
+		if n > 0 {
+			b.WriteString(",")
+		}
+		n++
+		b.WriteString("{")
+		jsonInt(&b, "entry", int64(e.ID), false)
+		jsonStr(&b, "status", status, true)
+		if rv != nil {
+			jsonInt(&b, "raw", rv.Raw, true)
+			jsonInt(&b, "adjusted", rv.Adjusted, true)
+			jsonStr(&b, "reason", rv.Reason, true)
+		}
+		b.WriteString("}")
+	}
+	b.WriteString("]}")
+	return b.String()
+}
+
+// ---------------------------------------------------------------------------
+// Competition helpers
+
+// Phase names where the competition stands at the current height.
+func (c *Competition) Phase() string {
+	now := runtime.ChainHeight()
+	switch {
+	case now <= c.SubmitBy:
+		return "submissions open"
+	case now <= c.CommitBy:
+		return "judges committing"
+	case now <= c.RevealBy:
+		return "judges revealing"
+	case !c.Finalized:
+		return "ready to finalize"
+	case now <= c.ClaimBy:
+		return "claims open"
+	case c.TrancheWindow > 0 && now <= c.checkpointClose(2):
+		return "checkpoints open"
+	default:
+		return "closed"
+	}
+}
+
+// Owed is what the realm still holds for this competition.
+func (c *Competition) Owed() int64 {
+	return c.Locked - c.Paid - c.Reclaimed
+}
+
+func (c *Competition) finalize() {
+	ids := make([]int, len(c.Entries))
+	for i, e := range c.Entries {
+		ids[i] = e.ID
+	}
+	sheets := []chest.Sheet{}
+	keys := []string{}
+	for _, j := range c.Judges {
+		for _, e := range c.Entries {
+			k := sheetKey(j, e.ID)
+			v := c.reveals.Get(k)
+			if v == nil || c.recusals.Has(k) {
+				continue
+			}
+			rv := v.(*Reveal)
+			sheets = append(sheets, chest.Sheet{Judge: j.String(), Entry: e.ID, Raw: rv.Raw, First: rv.Scores[0]})
+			keys = append(keys, k)
+		}
+	}
+	adjusted, stats, grand := chest.Normalize(sheets)
+	for i, k := range keys {
+		rv := c.reveals.Get(k).(*Reveal)
+		rv.Adjusted = adjusted[i]
+		rv.Counted = true
+	}
+	c.Results = chest.Rank(ids, sheets, adjusted)
+	c.Stats = stats
+	c.Grand = grand
+
+	tranches := c.TrancheWindow > 0
+	c.Slots = make([]*Slot, len(c.Prizes))
+	for i, amount := range c.Prizes {
+		s := &Slot{Rank: i + 1, Amount: amount}
+		for _, r := range c.Results {
+			if r.Ranked && r.Rank == i+1 {
+				s.Entry = r.Entry
+				s.Winner = c.Entries[r.Entry-1].Submitter
+			}
+		}
+		if s.Entry != 0 {
+			s.Parts[0], s.Parts[1], s.Parts[2] = chest.Split(amount, tranches)
+		} else {
+			s.Parts[0] = amount // no eligible entry: returned through Reclaim
+		}
+		c.Slots[i] = s
+	}
+	c.Finalized = true
+	c.FinalizedAt = runtime.ChainHeight()
+	chain.Emit("Finalized", "competition", strconv.Itoa(c.ID))
+}
+
+// pay marks one part paid, then sends it. State changes come first.
+func (c *Competition) pay(cur realm, s *Slot, part int, to address, kind string) {
+	if s.State[part] != partOwed || s.Parts[part] == 0 {
+		panic("nothing to claim here: already paid, reclaimed or empty")
+	}
+	amount := s.Parts[part]
+	s.State[part] = partPaid
+	c.Paid += amount
+	totalPaid += amount
+	c.Payouts = append(c.Payouts, Payout{Kind: kind, Rank: s.Rank, To: to, Amount: amount, Height: runtime.ChainHeight()})
+	chain.Emit("Paid", "competition", strconv.Itoa(c.ID), "rank", strconv.Itoa(s.Rank),
+		"kind", kind, "amount", strconv.FormatInt(amount, 10))
+	send(cur, to, amount)
+}
+
+func (c *Competition) mustWinnerSlot(rank int, caller address) *Slot {
+	if rank < 1 || rank > len(c.Slots) {
+		panic("no prize at that rank")
+	}
+	s := c.Slots[rank-1]
+	if s.Entry == 0 || s.Winner != caller {
+		panic("only the winner can claim this prize")
+	}
+	return s
+}
+
+func (c *Competition) mustTrancheSlot(rank, checkpoint int) *Slot {
+	if c.TrancheWindow == 0 {
+		panic("this competition pays prizes upfront, with no tranches")
+	}
+	if checkpoint != 1 && checkpoint != 2 {
+		panic("checkpoint must be 1 or 2")
+	}
+	if !c.Finalized {
+		panic("not finalized yet")
+	}
+	now := runtime.ChainHeight()
+	if now <= c.checkpointOpen(checkpoint) || now > c.checkpointClose(checkpoint) {
+		panic(ufmt.Sprintf("checkpoint %d is open from block %d to block %d", checkpoint,
+			c.checkpointOpen(checkpoint)+1, c.checkpointClose(checkpoint)))
+	}
+	if rank < 1 || rank > len(c.Slots) || c.Slots[rank-1].Entry == 0 {
+		panic("no winner at that rank")
+	}
+	return c.Slots[rank-1]
+}
+
+// Checkpoint k's window runs over the block heights (open, close].
+func (c *Competition) checkpointOpen(k int) int64 {
+	return c.ClaimBy + int64(k-1)*c.TrancheWindow
+}
+
+func (c *Competition) checkpointClose(k int) int64 {
+	return c.ClaimBy + int64(k)*c.TrancheWindow
+}
+
+func (c *Competition) isJudge(a address) bool {
+	for _, j := range c.Judges {
+		if j == a {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Competition) mustJudge(a address) {
+	if !c.isJudge(a) {
+		panic("only a judge on this competition's panel can do this")
+	}
+}
+
+func (c *Competition) mustEntry(entry int) {
+	if entry < 1 || entry > len(c.Entries) {
+		panic("no such entry")
+	}
+}
+
+func (c *Competition) offsetOf(judge address) int64 {
+	for _, s := range c.Stats {
+		if s.Judge == judge.String() {
+			return s.Offset
+		}
+	}
+	return 0
+}
+
+func (c *Competition) prizeForEntry(entry int) int64 {
+	for _, s := range c.Slots {
+		if s.Entry == entry {
+			return s.Amount
+		}
+	}
+	return 0
+}
+
+// sheetStatus describes one judge/entry pair: "recused", "revealed",
+// "committed", "missed" (committed, never revealed) or "none".
+func (c *Competition) sheetStatus(k string) (string, *Reveal) {
+	if c.recusals.Has(k) {
+		return "recused", nil
+	}
+	if v := c.reveals.Get(k); v != nil {
+		return "revealed", v.(*Reveal)
+	}
+	if c.commits.Has(k) {
+		if runtime.ChainHeight() > c.RevealBy {
+			return "missed", nil
+		}
+		return "committed", nil
+	}
+	return "none", nil
+}
+
+// ---------------------------------------------------------------------------
+// Package helpers
+
+// assertDirect allows only a direct call from a user's address
+// (gnokey maketx call), never one routed through another realm or a
+// maketx run script. A user call is the only frame whose realm has no
+// package path, so if the frame right before this realm is one, no code
+// sits between the signer and this function. This is the same guard the
+// core r/gnops/valopers realm uses for paid calls.
+func assertDirect(cur realm) {
+	if !cur.IsCurrent() || !cur.Previous().IsUserCall() {
+		panic("call this function directly from your address")
+	}
+}
+
+func send(cur realm, to address, amount int64) {
+	bk := banker.NewBanker(banker.BankerTypeRealmSend, cur)
+	bk.SendCoins(cur.Address(), to, chain.Coins{{Denom, amount}})
+}
+
+func mustGet(id int) *Competition {
+	v := competitions.Get(idKey(id))
+	if v == nil {
+		panic("no such competition")
+	}
+	return v.(*Competition)
+}
+
+func parseJudges(s string) []address {
+	parts := strings.Split(s, ",")
+	if len(parts) < MinJudges || len(parts) > MaxJudges {
+		panic(ufmt.Sprintf("the panel needs %d to %d judges", MinJudges, MaxJudges))
+	}
+	out := make([]address, 0, len(parts))
+	for _, p := range parts {
+		a := address(strings.TrimSpace(p))
+		if !a.IsValid() {
+			panic("invalid judge address: " + strings.TrimSpace(p))
+		}
+		for _, x := range out {
+			if x == a {
+				panic("judge listed twice: " + a.String())
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func parsePrizes(s string) ([]int64, int64) {
+	parts := strings.Split(s, ",")
+	if strings.TrimSpace(s) == "" || len(parts) > MaxPrizes {
+		panic(ufmt.Sprintf("the prize table needs 1 to %d amounts", MaxPrizes))
+	}
+	out := make([]int64, len(parts))
+	var total int64
+	for i, p := range parts {
+		v, err := strconv.ParseInt(strings.TrimSpace(p), 10, 64)
+		if err != nil || v <= 0 || v > MaxPrize {
+			panic("each prize must be a positive whole number of ugnot")
+		}
+		if i > 0 && v > out[i-1] {
+			panic("prizes must be listed highest first")
+		}
+		out[i] = v
+		total += v
+	}
+	return out, total
+}
+
+func checkLine(s string, max int, field string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > max || strings.ContainsAny(s, "\r\n") {
+		panic(ufmt.Sprintf("%s must be one line of 1 to %d characters", field, max))
+	}
+	return s
+}
+
+func checkURL(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > MaxRepo || !strings.HasPrefix(s, "https://") || len(s) <= len("https://") ||
+		strings.ContainsAny(s, " \t\r\n<>\"'`") {
+		panic("repo must be an https:// link with no spaces")
+	}
+	return s
+}
+
+func isHash(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, ch := range s {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func idKey(id int) string {
+	s := strconv.Itoa(id)
+	for len(s) < 10 {
+		s = "0" + s
+	}
+	return s
+}
+
+func sheetKey(judge address, entry int) string {
+	return judge.String() + "/" + strconv.Itoa(entry)
+}
+
+func jsonStr(b *strings.Builder, k, v string, comma bool) {
+	if comma {
+		b.WriteString(",")
+	}
+	b.WriteString(strconv.Quote(k) + ":" + strconv.Quote(v))
+}
+
+func jsonInt(b *strings.Builder, k string, v int64, comma bool) {
+	if comma {
+		b.WriteString(",")
+	}
+	b.WriteString(strconv.Quote(k) + ":" + strconv.FormatInt(v, 10))
+}
+-- realm/render.gno --
+package tavernchest
+
+import (
+	"chain/runtime"
+	"strconv"
+	"strings"
+
+	"gno.land/p/joel/chest/v0"
+	"gno.land/p/moul/txlink/v0"
+	"gno.land/p/nt/markdown/sanitize/v0"
+	"gno.land/p/nt/ufmt/v0"
+)
+
+// Render serves the gnoweb pages:
+//
+//	""                 home: open and finished competitions
+//	c/<id>             one competition and its leaderboard
+//	c/<id>/e/<n>       one entry with every judge's scores and reasons
+//	c/<id>/j/<addr>    one judge's scorecard
+//	c/<id>/audit       the pool: locked, paid, owed, reclaimable
+//	guide              how it works, with gnokey commands
+func Render(path string) string {
+	out := render(path)
+	// Make the page's own links absolute so they work from any gnoweb URL.
+	web := strings.TrimPrefix(selfPkgPath, "gno.land")
+	out = strings.ReplaceAll(out, "](:)", "]("+web+")")
+	return strings.ReplaceAll(out, "](:", "]("+web+":")
+}
+
+func render(path string) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	switch {
+	case path == "":
+		return renderHome()
+	case len(parts) == 1 && parts[0] == "guide":
+		return renderGuide()
+	case len(parts) >= 2 && parts[0] == "c":
+		id, err := strconv.Atoi(parts[1])
+		if err != nil {
+			return notFound()
+		}
+		v := competitions.Get(idKey(id))
+		if v == nil {
+			return notFound()
+		}
+		c := v.(*Competition)
+		switch {
+		case len(parts) == 2:
+			return renderCompetition(c)
+		case len(parts) == 3 && parts[2] == "audit":
+			return renderAudit(c)
+		case len(parts) == 4 && parts[2] == "e":
+			n, err := strconv.Atoi(parts[3])
+			if err != nil || n < 1 || n > len(c.Entries) {
+				return notFound()
+			}
+			return renderEntry(c, c.Entries[n-1])
+		case len(parts) == 4 && parts[2] == "j":
+			a := address(parts[3])
+			if !c.isJudge(a) {
+				return notFound()
+			}
+			return renderScorecard(c, a)
+		}
+	}
+	return notFound()
+}
+
+const notice = "\n---\n\n*Tavern Chest is an unofficial community project. Amounts are in GNOT (1 GNOT = 1,000,000 ugnot). Heights are block heights.*\n"
+
+func notFound() string {
+	return "# Not found\n\n[Back to Tavern Chest](:)\n"
+}
+
+func renderHome() string {
+	var b strings.Builder
+	b.WriteString("# Tavern Chest\n\n")
+	b.WriteString("Judged prize competitions with the money locked in public. The organiser locks the whole prize pool up front, a named judge panel scores every entry with public reasons, and the payout follows the ranking. No one can move the pool outside the rules after the lock.\n\n")
+	ok, bal, owed := Solvency()
+	b.WriteString(ufmt.Sprintf("- **Locked so far:** %s\n- **Paid to winners:** %s\n- **Returned to organisers:** %s\n- **Held now:** %s, owed %s (%s)\n- **Current block:** %d\n\n",
+		gnot(totalLocked), gnot(totalPaid), gnot(totalBack), gnot(bal), gnot(owed), solventWord(ok), runtime.ChainHeight()))
+	b.WriteString(ufmt.Sprintf("[Create a competition](%s) · [How it works](:guide)\n\n", txlink.NewLink("CreateCompetition").URL()))
+
+	if competitions.Size() == 0 {
+		b.WriteString("No competitions yet.\n")
+		return b.String() + notice
+	}
+	b.WriteString("| # | Competition | Phase | Entries | Prize pool | Paid |\n|---|---|---|---|---|---|\n")
+	competitions.ReverseIterate("", "", func(_ string, v any) bool {
+		c := v.(*Competition)
+		b.WriteString(ufmt.Sprintf("| %d | [%s](:c/%d) | %s | %d | %s | %s |\n",
+			c.ID, sanitize.TableCell(c.Title), c.ID, c.Phase(), len(c.Entries), gnot(c.Locked), gnot(c.Paid)))
+		return false
+	})
+	return b.String() + notice
+}
+
+func renderCompetition(c *Competition) string {
+	var b strings.Builder
+	id := strconv.Itoa(c.ID)
+	b.WriteString(ufmt.Sprintf("# %s\n\n", sanitize.InlineText(c.Title)))
+	b.WriteString(ufmt.Sprintf("**Phase:** %s · **Prize pool:** %s locked at block %d · [Pool audit](:c/%d/audit) · [All competitions](:)\n\n",
+		c.Phase(), gnot(c.Locked), c.CreatedAt, c.ID))
+	b.WriteString(ufmt.Sprintf("Organiser: `%s`\n\n", c.Organiser))
+
+	b.WriteString("## Rubric\n\nEach judge scores each criterion from 0 to 10.\n\n| Criterion | Weight |\n|---|---|\n")
+	for _, cr := range c.Rubric {
+		b.WriteString(ufmt.Sprintf("| %s | %d%% |\n", sanitize.TableCell(cr.Name), cr.Weight))
+	}
+
+	b.WriteString("\n## Judges\n\n")
+	for _, j := range c.Judges {
+		b.WriteString(ufmt.Sprintf("- [`%s`](:c/%d/j/%s)\n", j, c.ID, j))
+	}
+
+	b.WriteString("\n## Prizes\n\n| Rank | Prize | Paid as |\n|---|---|---|\n")
+	for i, p := range c.Prizes {
+		up, c1, c2 := chest.Split(p, c.TrancheWindow > 0)
+		how := "all upfront"
+		if c.TrancheWindow > 0 {
+			how = ufmt.Sprintf("%s upfront, %s at checkpoint 1, %s at checkpoint 2", gnot(up), gnot(c1), gnot(c2))
+		}
+		b.WriteString(ufmt.Sprintf("| %d | %s | %s |\n", i+1, gnot(p), how))
+	}
+
+	b.WriteString("\n## Deadlines\n\n")
+	b.WriteString(ufmt.Sprintf("- **Submissions close:** block %d\n- **Commits close:** block %d\n- **Reveals close:** block %d\n- **Claims close:** block %d\n",
+		c.SubmitBy, c.CommitBy, c.RevealBy, c.ClaimBy))
+	if c.TrancheWindow > 0 {
+		b.WriteString(ufmt.Sprintf("- **Checkpoint 1:** blocks %d to %d\n- **Checkpoint 2:** blocks %d to %d\n",
+			c.checkpointOpen(1)+1, c.checkpointClose(1), c.checkpointOpen(2)+1, c.checkpointClose(2)))
+	}
+	b.WriteString(ufmt.Sprintf("- **Now:** block %d\n", runtime.ChainHeight()))
+
+	b.WriteString("\n## Actions\n\n")
+	now := runtime.ChainHeight()
+	if now <= c.SubmitBy {
+		b.WriteString(ufmt.Sprintf("- [Submit an entry](%s)\n", txlink.NewLink("Submit").AddArgs("competition", id).URL()))
+	}
+	if now > c.RevealBy && !c.Finalized {
+		b.WriteString(ufmt.Sprintf("- [Finalize the ranking](%s), open to anyone\n", txlink.NewLink("Finalize").AddArgs("competition", id).URL()))
+	}
+	if c.Finalized && now <= c.ClaimBy {
+		b.WriteString(ufmt.Sprintf("- Winners: [claim your prize](%s) (enter your rank)\n", txlink.NewLink("Claim").AddArgs("competition", id).URL()))
+	}
+	if now > c.ClaimBy {
+		b.WriteString(ufmt.Sprintf("- Organiser: [reclaim what can no longer be paid](%s)\n", txlink.NewLink("Reclaim").AddArgs("competition", id).URL()))
+	}
+
+	if c.Finalized {
+		b.WriteString("\n## Leaderboard\n\nScores are each entry's mean adjusted score, after judge normalisation.\n\n")
+		b.WriteString("| Rank | Entry | Score | Judges | Prize |\n|---|---|---|---|---|\n")
+		for _, r := range c.Results {
+			e := c.Entries[r.Entry-1]
+			rank := "unranked"
+			if r.Ranked {
+				rank = strconv.Itoa(r.Rank)
+			}
+			prize := "-"
+			if p := c.prizeForEntry(r.Entry); p > 0 {
+				prize = gnot(p)
+			}
+			b.WriteString(ufmt.Sprintf("| %s | [%s](:c/%d/e/%d) | %s | %d | %s |\n",
+				rank, sanitize.TableCell(e.Title), c.ID, e.ID, chest.FormatScore(r.Score), r.Judges, prize))
+		}
+	} else {
+		b.WriteString(ufmt.Sprintf("\n## Entries (%d)\n\n", len(c.Entries)))
+		if len(c.Entries) == 0 {
+			b.WriteString("No entries yet.\n")
+		} else {
+			b.WriteString("| # | Entry | Submitted by | Scores revealed |\n|---|---|---|---|\n")
+			for _, e := range c.Entries {
+				n := 0
+				for _, j := range c.Judges {
+					if c.reveals.Has(sheetKey(j, e.ID)) {
+						n++
+					}
+				}
+				b.WriteString(ufmt.Sprintf("| %d | [%s](:c/%d/e/%d) | `%s` | %d of %d |\n",
+					e.ID, sanitize.TableCell(e.Title), c.ID, e.ID, e.Submitter, n, len(c.Judges)))
+			}
+		}
+	}
+	return b.String() + notice
+}
+
+func renderEntry(c *Competition, e *Entry) string {
+	var b strings.Builder
+	b.WriteString(ufmt.Sprintf("# %s\n\n", sanitize.InlineText(e.Title)))
+	b.WriteString(ufmt.Sprintf("Entry %d in [%s](:c/%d), submitted by `%s` at block %d.\n\n",
+		e.ID, sanitize.InlineText(c.Title), c.ID, e.Submitter, e.Height))
+	if u := sanitize.URL(e.Repo); u != "" {
+		b.WriteString(ufmt.Sprintf("- **Repo:** [%s](%s)\n", sanitize.InlineText(e.Repo), u))
+	}
+	if e.RealmPath != "" {
+		b.WriteString(ufmt.Sprintf("- **Realm:** `%s`\n", e.RealmPath))
+	}
+	if c.Finalized {
+		for _, r := range c.Results {
+			if r.Entry != e.ID {
+				continue
+			}
+			rank := "unranked (fewer than 2 judges counted)"
+			if r.Ranked {
+				rank = strconv.Itoa(r.Rank)
+			}
+			b.WriteString(ufmt.Sprintf("- **Final score:** %s · **Rank:** %s\n", chest.FormatScore(r.Score), rank))
+		}
+	}
+
+	b.WriteString("\n## Judges\n\n")
+	if c.Finalized {
+		b.WriteString("Raw is the judge's weighted score. Adjusted = raw - judge mean + mean of all judge means, kept between 0 and 100.\n\n")
+	}
+	b.WriteString("| Judge | Status | Scores | Raw | Offset | Adjusted | Reason |\n|---|---|---|---|---|---|---|\n")
+	for _, j := range c.Judges {
+		status, rv := c.sheetStatus(sheetKey(j, e.ID))
+		scores, raw, off, adj, reason := "-", "-", "-", "-", "-"
+		if rv != nil {
+			parts := make([]string, len(rv.Scores))
+			for i, s := range rv.Scores {
+				parts[i] = strconv.Itoa(s)
+			}
+			scores = strings.Join(parts, " / ")
+			raw = chest.FormatScore(rv.Raw)
+			reason = sanitize.TableCell(rv.Reason)
+			if c.Finalized && rv.Counted {
+				off = chest.FormatScore(c.offsetOf(j))
+				adj = chest.FormatScore(rv.Adjusted)
+			}
+		} else if status == "committed" {
+			scores = "hidden until reveal"
+		}
+		b.WriteString(ufmt.Sprintf("| [`%s`](:c/%d/j/%s) | %s | %s | %s | %s | %s | %s |\n",
+			shortAddr(j), c.ID, j, status, scores, raw, off, adj, reason))
+	}
+	b.WriteString("\nScores are listed in rubric order: ")
+	names := make([]string, len(c.Rubric))
+	for i, cr := range c.Rubric {
+		names[i] = sanitize.InlineText(cr.Name)
+	}
+	b.WriteString(strings.Join(names, " / ") + ".\n")
+
+	now := runtime.ChainHeight()
+	id, n := strconv.Itoa(c.ID), strconv.Itoa(e.ID)
+	b.WriteString("\n## Judge actions\n\n")
+	switch {
+	case now <= c.CommitBy:
+		b.WriteString(ufmt.Sprintf("- [Commit scores](%s) (compute the hash first, see the [guide](:guide))\n",
+			txlink.NewLink("CommitScores").AddArgs("competition", id, "entry", n).URL()))
+		b.WriteString(ufmt.Sprintf("- [Declare a conflict](%s) and step aside from this entry\n",
+			txlink.NewLink("DeclareConflict").AddArgs("competition", id, "entry", n).URL()))
+	case now <= c.RevealBy:
+		b.WriteString(ufmt.Sprintf("- [Reveal scores](%s)\n",
+			txlink.NewLink("RevealScores").AddArgs("competition", id, "entry", n).URL()))
+	default:
+		b.WriteString("Judging is over for this competition.\n")
+	}
+	return b.String() + notice
+}
+
+func renderScorecard(c *Competition, j address) string {
+	var b strings.Builder
+	b.WriteString(ufmt.Sprintf("# Judge scorecard\n\n`%s` on [%s](:c/%d)\n\n", j, sanitize.InlineText(c.Title), c.ID))
+	revealed, missed, recused := 0, 0, 0
+	for _, e := range c.Entries {
+		switch s, _ := c.sheetStatus(sheetKey(j, e.ID)); s {
+		case "revealed":
+			revealed++
+		case "missed":
+			missed++
+		case "recused":
+			recused++
+		}
+	}
+	b.WriteString(ufmt.Sprintf("- **Revealed:** %d · **Missed reveals:** %d · **Recused:** %d\n", revealed, missed, recused))
+	if c.Finalized {
+		for _, s := range c.Stats {
+			if s.Judge == j.String() {
+				b.WriteString(ufmt.Sprintf("- **Judge mean:** %s · **Mean of all judges:** %s · **Normalisation offset:** %s\n",
+					chest.FormatScore(s.Mean), chest.FormatScore(c.Grand), chest.FormatScore(s.Offset)))
+			}
+		}
+	}
+	b.WriteString("\n| Entry | Status | Raw | Adjusted | Reason |\n|---|---|---|---|---|\n")
+	for _, e := range c.Entries {
+		status, rv := c.sheetStatus(sheetKey(j, e.ID))
+		raw, adj, reason := "-", "-", "-"
+		if rv != nil {
+			raw = chest.FormatScore(rv.Raw)
+			reason = sanitize.TableCell(rv.Reason)
+			if c.Finalized && rv.Counted {
+				adj = chest.FormatScore(rv.Adjusted)
+			}
+		}
+		b.WriteString(ufmt.Sprintf("| [%s](:c/%d/e/%d) | %s | %s | %s | %s |\n",
+			sanitize.TableCell(e.Title), c.ID, e.ID, status, raw, adj, reason))
+	}
+	return b.String() + notice
+}
+
+func renderAudit(c *Competition) string {
+	var b strings.Builder
+	b.WriteString(ufmt.Sprintf("# Pool audit: %s\n\n[Back to the competition](:c/%d)\n\n", sanitize.InlineText(c.Title), c.ID))
+	ok, bal, owed := Solvency()
+	b.WriteString(ufmt.Sprintf("| Locked | Paid to winners | Returned to organiser | Still held |\n|---|---|---|---|\n| %s | %s | %s | %s |\n\n",
+		gnot(c.Locked), gnot(c.Paid), gnot(c.Reclaimed), gnot(c.Owed())))
+	b.WriteString(ufmt.Sprintf("Realm-wide check: the realm holds %s and owes %s across all competitions, so it is **%s**.\n\n",
+		gnot(bal), gnot(owed), solventWord(ok)))
+
+	if c.Finalized {
+		b.WriteString("## Prize slots\n\n| Rank | Winner | Upfront | Checkpoint 1 | Checkpoint 2 |\n|---|---|---|---|---|\n")
+		for _, s := range c.Slots {
+			who := "no eligible entry"
+			if s.Entry != 0 {
+				who = ufmt.Sprintf("[entry %d](:c/%d/e/%d) `%s`", s.Entry, c.ID, s.Entry, shortAddr(s.Winner))
+			}
+			b.WriteString(ufmt.Sprintf("| %d | %s | %s | %s | %s |\n", s.Rank, who,
+				partCell(c, s, 0), partCell(c, s, 1), partCell(c, s, 2)))
+		}
+	} else {
+		b.WriteString("Prize slots are fixed when the competition is finalized.\n")
+	}
+
+	b.WriteString("\n## Payouts\n\n")
+	if len(c.Payouts) == 0 {
+		b.WriteString("None yet.\n")
+	} else {
+		b.WriteString("| Block | Kind | Rank | To | Amount |\n|---|---|---|---|---|\n")
+		for _, p := range c.Payouts {
+			rank := "-"
+			if p.Rank > 0 {
+				rank = strconv.Itoa(p.Rank)
+			}
+			b.WriteString(ufmt.Sprintf("| %d | %s | %s | `%s` | %s |\n", p.Height, p.Kind, rank, p.To, gnot(p.Amount)))
+		}
+	}
+	if runtime.ChainHeight() > c.ClaimBy {
+		b.WriteString(ufmt.Sprintf("\n[Reclaim](%s) (organiser only)\n", txlink.NewLink("Reclaim").AddArgs("competition", strconv.Itoa(c.ID)).URL()))
+	}
+	return b.String() + notice
+}
+
+func renderGuide() string {
+	return `# How Tavern Chest works
+
+1. **Lock.** The organiser calls CreateCompetition with a rubric, a judge panel, a prize table and four deadlines (block heights), and sends exactly the prize-table total. The pool is locked from that moment.
+2. **Submit.** Anyone except a judge submits one entry per address: a title, an https repo link and an optional realm path.
+3. **Commit.** Each judge scores each entry from 0 to 10 per criterion, writes a one-line public reason, and commits a hash of scores, reason and a secret salt. Nobody can see the scores yet. A judge with a conflict calls DeclareConflict and steps aside from that entry.
+4. **Reveal.** After the commit deadline, judges reveal. The realm checks every reveal against its hash.
+5. **Finalize.** After the reveal deadline, anyone calls Finalize. The realm normalises each judge (adjusted = raw - judge mean + mean of all judge means, kept between 0 and 100), averages each entry over the judges who revealed and didn't recuse, and ranks. An entry needs 2 such judges to be ranked. Ties go to the higher first-criterion score, then to the earlier entry.
+6. **Claim.** Winners claim before the claim deadline. With tranches on, 25% is paid now, 25% at checkpoint 1 and 50% at checkpoint 2, each released when a majority of the panel approves.
+7. **Reclaim.** After the claim deadline, the organiser gets back unused prize slots, unclaimed prizes and tranches nobody approved or claimed in time.
+
+## Try it with gnokey
+
+Submit an entry to competition 1:
+
+` + "```" + `
+gnokey maketx call -pkgpath "` + selfPath() + `" -func "Submit" \
+  -args "1" -args "My entry" -args "https://github.com/me/my-entry" -args "" \
+  -gas-fee 1000000ugnot -gas-wanted 20000000 \
+  -broadcast ` + netFlags() + ` mykey
+` + "```" + `
+
+Judges: compute your commitment offline with the script in the project's repo (tools/commit-hash.py), then commit:
+
+` + "```" + `
+gnokey maketx call -pkgpath "` + selfPath() + `" -func "CommitScores" \
+  -args "1" -args "3" -args "<64-character hash>" \
+  -gas-fee 1000000ugnot -gas-wanted 20000000 \
+  -broadcast ` + netFlags() + ` judgekey
+` + "```" + `
+
+Reveal after the commit deadline with the same scores, reason and salt:
+
+` + "```" + `
+gnokey maketx call -pkgpath "` + selfPath() + `" -func "RevealScores" \
+  -args "1" -args "3" -args "8,7,9" -args "Clear setup steps, design section is thin" -args "<your salt>" \
+  -gas-fee 1000000ugnot -gas-wanted 20000000 \
+  -broadcast ` + netFlags() + ` judgekey
+` + "```" + `
+
+The reason must be one line of up to 280 characters with no spaces at either end. Keep your salt: without it you can't reveal, and a missed reveal shows on your scorecard.
+
+Every function that moves money (CreateCompetition, Claim, ClaimTranche, Reclaim) only accepts a direct call from your own address.
+` + notice
+}
+
+// ---------------------------------------------------------------------------
+
+func selfPath() string {
+	return selfPkgPath
+}
+
+// netFlags gives the gnokey flags for the chain this realm runs on, so the
+// guide's commands work as pasted on mainnet and on Onyx.
+func netFlags() string {
+	switch id := runtime.ChainID(); id {
+	case "gnoland-1":
+		return "-chainid gnoland-1 -remote https://rpc.gno.land:443"
+	case "onyx-1":
+		return "-chainid onyx-1 -remote https://rpc.onyx.testnets.gno.land:443"
+	default:
+		return "-chainid " + id + " -remote <rpc address>"
+	}
+}
+
+func gnot(ugnot int64) string {
+	whole := ugnot / 1_000_000
+	frac := ugnot % 1_000_000
+	if frac == 0 {
+		return strconv.FormatInt(whole, 10) + " GNOT"
+	}
+	f := strconv.FormatInt(frac, 10)
+	for len(f) < 6 {
+		f = "0" + f
+	}
+	f = strings.TrimRight(f, "0")
+	return strconv.FormatInt(whole, 10) + "." + f + " GNOT"
+}
+
+func solventWord(ok bool) string {
+	if ok {
+		return "solvent"
+	}
+	return "NOT solvent"
+}
+
+func shortAddr(a address) string {
+	s := a.String()
+	if len(s) <= 14 {
+		return s
+	}
+	return s[:8] + "…" + s[len(s)-4:]
+}
+
+func partCell(c *Competition, s *Slot, p int) string {
+	if s.Parts[p] == 0 {
+		return "-"
+	}
+	state := "owed"
+	switch s.State[p] {
+	case partPaid:
+		state = "paid"
+	case partReclaimed:
+		state = "reclaimed"
+	}
+	if p > 0 && s.State[p] == partOwed {
+		state = ufmt.Sprintf("owed, %d of %d approvals", len(s.Approvals[p-1]), len(c.Judges))
+	}
+	return gnot(s.Parts[p]) + " " + state
+}

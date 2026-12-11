@@ -1,0 +1,72 @@
+# Tavern Chest end-to-end check on a real in-memory node.
+# Built by tests/make-e2e.sh, which appends the package and realm sources.
+
+loadpkg gno.land/p/nt/avl/v0
+loadpkg gno.land/p/nt/ufmt/v0
+loadpkg gno.land/p/moul/txlink/v0
+loadpkg gno.land/p/nt/markdown/sanitize/v0
+loadpkg gno.land/p/joel/chest/v0 $WORK/chest
+loadpkg gno.land/r/joel/tavernchest $WORK/realm
+adduser judgea
+adduser judgeb
+
+gnoland start
+
+## locking the wrong amount is refused and nothing moves
+! gnokey maketx call -pkgpath gno.land/r/joel/tavernchest -func CreateCompetition -args 'E2E Cup' -args 'Clarity,Setup,Design' -args '40,30,30' -args $judgea_user_addr,$judgeb_user_addr -args '3000000,2000000' -args 100000 -args 200000 -args 300000 -args 400000 -args 1000 -send 4000000ugnot -gas-fee 1000000ugnot -gas-wanted 30000000 -broadcast -chainid=tendermint_test test1
+stderr 'send exactly 5000000ugnot, the prize table total'
+
+## locking the exact amount works
+gnokey maketx call -pkgpath gno.land/r/joel/tavernchest -func CreateCompetition -args 'E2E Cup' -args 'Clarity,Setup,Design' -args '40,30,30' -args $judgea_user_addr,$judgeb_user_addr -args '3000000,2000000' -args 100000 -args 200000 -args 300000 -args 400000 -args 1000 -send 5000000ugnot -gas-fee 1000000ugnot -gas-wanted 30000000 -broadcast -chainid=tendermint_test test1
+stdout '\(1 int\)'
+stdout 'OK!'
+
+## the realm holds what it owes
+gnokey query vm/qeval --data 'gno.land/r/joel/tavernchest.Solvency()'
+stdout '\(true bool\)'
+stdout '\(5000000 int64\)'
+
+## a run script can't lock a pool for you
+! gnokey maketx run -send 5000000ugnot -gas-fee 1000000ugnot -gas-wanted 30000000 -broadcast -chainid=tendermint_test test1 $WORK/run/create.gno
+stderr 'call this function directly from your address'
+
+## a run script can't claim or reclaim
+! gnokey maketx run -gas-fee 1000000ugnot -gas-wanted 30000000 -broadcast -chainid=tendermint_test test1 $WORK/run/claim.gno
+stderr 'call this function directly from your address'
+! gnokey maketx run -gas-fee 1000000ugnot -gas-wanted 30000000 -broadcast -chainid=tendermint_test test1 $WORK/run/reclaim.gno
+stderr 'call this function directly from your address'
+
+## still solvent, still 5 GNOT held
+gnokey query vm/qeval --data 'gno.land/r/joel/tavernchest.Solvency()'
+stdout '\(true bool\)'
+stdout '\(5000000 int64\)'
+
+## the home page renders
+gnokey query vm/qrender --data 'gno.land/r/joel/tavernchest:'
+stdout 'Tavern Chest'
+stdout 'E2E Cup'
+
+-- run/create.gno --
+package main
+
+import "gno.land/r/joel/tavernchest"
+
+func main(cur realm) {
+	tavernchest.CreateCompetition(cross(cur), "Run Cup", "A,B", "50,50", "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5,g1us8428u2a5satrlxzagqqa5m6vmuze025anjlj", "5000000", 100000, 200000, 300000, 400000, 1000)
+}
+-- run/claim.gno --
+package main
+
+import "gno.land/r/joel/tavernchest"
+
+func main(cur realm) {
+	tavernchest.Claim(cross(cur), 1, 1)
+}
+-- run/reclaim.gno --
+package main
+
+import "gno.land/r/joel/tavernchest"
+
+func main(cur realm) {
+	tavernchest.Reclaim(cross(cur), 1)
+}
